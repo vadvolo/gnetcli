@@ -33,6 +33,7 @@ import (
 	pb "github.com/annetutil/gnetcli/pkg/server/proto"
 	"github.com/annetutil/gnetcli/pkg/streamer"
 	"github.com/annetutil/gnetcli/pkg/streamer/ssh"
+	"github.com/annetutil/gnetcli/pkg/streamer/sshconsole"
 	"github.com/annetutil/gnetcli/pkg/streamer/telnet"
 	gtrace "github.com/annetutil/gnetcli/pkg/trace"
 )
@@ -66,9 +67,13 @@ type Server struct {
 }
 
 type hostParams struct {
-	port         int
-	device       string
+	port   int
+	device string
+	// creds authenticate the SSH or telnet session. With StreamerType_ssh_console
+	// that session ends on the console server, and deviceCreds answer the
+	// device's own login prompt on the serial line.
 	creds        credentials.Credentials
+	deviceCreds  credentials.Credentials
 	ip           netip.Addr
 	proxyJump    string
 	controlPath  string
@@ -198,6 +203,8 @@ func (m *Server) createStreamer(cfg StreamerConfig, add func(op gtrace.Operation
 	switch cfg.params.streamerType {
 	case pb.StreamerType_StreamerType_telnet:
 		return m.createStreamerTelnet(cfg, add)
+	case pb.StreamerType_StreamerType_ssh_console:
+		return m.createStreamerSSHConsole(cfg, add)
 	case pb.StreamerType_StreamerType_ssh, pb.StreamerType_StreamerType_unknown:
 		// Default to SSH for unknown/unspecified streamer type
 		return m.createStreamerSSH(cfg, add)
@@ -217,6 +224,31 @@ func (m *Server) createStreamerTelnet(cfg StreamerConfig, add func(op gtrace.Ope
 }
 
 func (m *Server) createStreamerSSH(cfg StreamerConfig, add func(op gtrace.Operation, data []byte)) (streamer.Connector, error) {
+	streamerOpts, err := m.sshStreamerOptions(cfg, add)
+	if err != nil {
+		return nil, err
+	}
+	return ssh.NewStreamer(cfg.connHost, cfg.creds, streamerOpts...), nil
+}
+
+// createStreamerSSHConsole reaches a device's serial console through a console
+// server that exposes each serial line over SSH (Opengear: port 3000+N). SSH
+// authenticates to the console server with cfg.creds; the device login uses
+// the credentials sent with the request (params.deviceCreds).
+func (m *Server) createStreamerSSHConsole(cfg StreamerConfig, add func(op gtrace.Operation, data []byte)) (streamer.Connector, error) {
+	if cfg.params.deviceCreds == nil {
+		return nil, errConsoleNoDeviceCreds
+	}
+	streamerOpts, err := m.sshStreamerOptions(cfg, add)
+	if err != nil {
+		return nil, err
+	}
+	return sshconsole.NewStreamer(cfg.connHost, cfg.creds, cfg.params.deviceCreds, streamerOpts), nil
+}
+
+// sshStreamerOptions builds the SSH options shared by the ssh and ssh_console
+// streamers: environment, trace, port, ProxyJump tunnel and ControlPath.
+func (m *Server) sshStreamerOptions(cfg StreamerConfig, add func(op gtrace.Operation, data []byte)) ([]ssh.StreamerOption, error) {
 	streamerOpts := []ssh.StreamerOption{ssh.WithLogger(cfg.logger)}
 	for name, value := range cfg.params.environment {
 		streamerOpts = append(streamerOpts, ssh.WithEnv(name, value))
@@ -227,7 +259,6 @@ func (m *Server) createStreamerSSH(cfg StreamerConfig, add func(op gtrace.Operat
 	if cfg.port > 0 {
 		streamerOpts = append(streamerOpts, ssh.WithPort(cfg.port))
 	}
-	connHost := cfg.connHost
 	if cfg.params.proxyJump != "" {
 		jumpHostParams, err := m.getHostParams(cfg.params.proxyJump, nil)
 		if err != nil {
@@ -257,7 +288,7 @@ func (m *Server) createStreamerSSH(cfg StreamerConfig, add func(op gtrace.Operat
 	if cfg.params.controlPath != "" {
 		streamerOpts = append(streamerOpts, ssh.WithSSHControlFIle(cfg.params.controlPath))
 	}
-	return ssh.NewStreamer(connHost, cfg.creds, streamerOpts...), nil
+	return streamerOpts, nil
 }
 
 func (m *Server) makeDevice(hostname string, params hostParams, add func(op gtrace.Operation, data []byte), logger *zap.Logger) (device.Device, error) {
@@ -520,6 +551,9 @@ func (m *Server) updateHostParams(hostname string, params hostParams) {
 }
 
 func (m *Server) getHostParams(hostname string, cmdParams *pb.HostParams) (hostParams, error) {
+	if cmdParams.GetStreamerType() == pb.StreamerType_StreamerType_ssh_console {
+		return m.getConsoleHostParams(cmdParams)
+	}
 	// from config
 	defaultCreds, err := m.devAuthApp.Get(hostname)
 	if err != nil {
@@ -607,6 +641,64 @@ func (m *Server) getHostParams(hostname string, cmdParams *pb.HostParams) (hostP
 	if defaultHostParams.host != "" {
 		res.host = defaultHostParams.host
 		res.ip = defaultHostParams.ip
+	}
+	return res, nil
+}
+
+var (
+	errConsoleNoDeviceCreds = errors.New("ssh_console needs credentials in HostParams for the device login")
+	errConsoleNoAddress     = errors.New("ssh_console needs the console server's address in HostParams.ip")
+	errConsoleNoPort        = errors.New("ssh_console needs the serial port's SSH port in HostParams.port (Opengear: 3000+N)")
+)
+
+// getConsoleHostParams builds the parameters of a StreamerType_ssh_console
+// call. Everything comes from this request: the console server's address and
+// port, and the device login. The server's own credentials (dev_auth) and its
+// ssh config are looked up by the console server's address, never by the
+// device hostname - a Hostname entry for the device would otherwise send the
+// connection to the device's management address instead of its console. No
+// SetEnv is sent: the session ends on the console server, not on the device.
+func (m *Server) getConsoleHostParams(cmdParams *pb.HostParams) (hostParams, error) {
+	cmdCreds := cmdParams.GetCredentials()
+	if cmdCreds == nil || cmdCreds.GetLogin() == "" {
+		return hostParams{}, errConsoleNoDeviceCreds
+	}
+	ip, port, err := makeHostConnectionParams(cmdParams)
+	if err != nil {
+		return hostParams{}, err
+	}
+	if !ip.IsValid() {
+		return hostParams{}, errConsoleNoAddress
+	}
+	if port == 0 {
+		return hostParams{}, errConsoleNoPort
+	}
+	consoleHost := ip.String()
+	sshCreds, err := m.devAuthApp.Get(consoleHost)
+	if err != nil {
+		return hostParams{}, fmt.Errorf("console server credentials: %w", err)
+	}
+	conn, err := m.devAuthApp.getConnectionParams(consoleHost, cmdParams)
+	if err != nil {
+		return hostParams{}, err
+	}
+	deviceCreds, err := BuildCreds(consoleHost, cmdCreds.GetLogin(), cmdCreds.GetPassword(), false, "", nil)
+	if err != nil {
+		return hostParams{}, err
+	}
+	res := hostParams{
+		port:         port,
+		device:       cmdParams.GetDevice(),
+		creds:        sshCreds,
+		deviceCreds:  deviceCreds,
+		ip:           ip,
+		proxyJump:    conn.proxyJump,
+		controlPath:  conn.controlPath,
+		streamerType: pb.StreamerType_StreamerType_ssh_console,
+	}
+	if conn.host != "" {
+		res.host = conn.host
+		res.ip = conn.ip
 	}
 	return res, nil
 }

@@ -26,6 +26,7 @@ class StreamerType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     StreamerType_unknown: _ClassVar[StreamerType]
     StreamerType_ssh: _ClassVar[StreamerType]
     StreamerType_telnet: _ClassVar[StreamerType]
+    StreamerType_ssh_console: _ClassVar[StreamerType]
 
 class FileStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -44,6 +45,7 @@ Device_error: DeviceResultStatus
 StreamerType_unknown: StreamerType
 StreamerType_ssh: StreamerType
 StreamerType_telnet: StreamerType
+StreamerType_ssh_console: StreamerType
 FileStatus_notset: FileStatus
 FileStatus_ok: FileStatus
 FileStatus_error: FileStatus

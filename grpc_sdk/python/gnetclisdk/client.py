@@ -29,6 +29,7 @@ GRPC_MAX_MESSAGE_LENGTH = 130 * 1024**2
 STREAMER_UNKNOWN = server_pb2.StreamerType_unknown
 STREAMER_SSH = server_pb2.StreamerType_ssh
 STREAMER_TELNET = server_pb2.StreamerType_telnet
+STREAMER_SSH_CONSOLE = server_pb2.StreamerType_ssh_console
 
 default_grpc_options: List[Tuple[str, Any]] = [
     ("grpc.max_concurrent_streams", 900),

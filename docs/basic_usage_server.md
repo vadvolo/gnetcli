@@ -129,3 +129,34 @@ dev_auth:
   use_agent: true
 port: 0  # 0 random
 ```
+
+### Serial console through an SSH console server
+
+`streamer_type: StreamerType_ssh_console` reaches a device's serial console
+through a console server that exposes each serial line over SSH, such as
+Opengear (port `3000+N` for serial port `N`). The server's `dev_auth`
+credentials log in to the console server; the request's `credentials` answer the
+device's own login prompt on the serial line. The device type must handle that
+prompt (the `juniper` device does, including a factory-default switch: `root`
+with no password lands in the shell, and it enters `cli`).
+
+```json
+{
+  "host": "sw1",
+  "device": "juniper",
+  "ip": "192.0.2.10",
+  "port": 3015,
+  "streamer_type": "StreamerType_ssh_console",
+  "credentials": {"login": "root", "password": ""}
+}
+```
+
+- `ip`, `port` and `credentials.login` are required.
+- `dev_auth` and the ssh config (`ProxyJump`, `ControlPath`, `Hostname`) are
+  looked up by the console server's address (`ip`), not by `host`: a `Hostname`
+  entry for the device would otherwise send the connection to its management
+  address.
+- No `SetEnv` is sent and file transfer is refused: both would act on the
+  console server rather than on the device.
+- The CLI has the same mode: `-console-login <user> [-console-key <file>]`, with
+  `-login`/`-password` for the device.

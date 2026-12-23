@@ -65,6 +65,7 @@ enum StreamerType {
   StreamerType_unknown = 0;
   StreamerType_ssh = 1;
   StreamerType_telnet = 2;
+  StreamerType_ssh_console = 3;
 }
 
 message HostParams {
