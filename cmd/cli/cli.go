@@ -23,7 +23,9 @@ import (
 	"github.com/annetutil/gnetcli/pkg/device"
 	"github.com/annetutil/gnetcli/pkg/models"
 	"github.com/annetutil/gnetcli/pkg/server"
+	"github.com/annetutil/gnetcli/pkg/streamer"
 	"github.com/annetutil/gnetcli/pkg/streamer/ssh"
+	"github.com/annetutil/gnetcli/pkg/streamer/sshconsole"
 	"go.uber.org/zap"
 )
 
@@ -88,6 +90,8 @@ func main() {
 	jsonOut := flag.Bool("json", false, "Output in JSON")
 	quietOut := flag.Bool("q", false, "Quiet output print only response")
 	deviceFiles := flag.String("dev-conf", "", "Path to yaml with device types")
+	consoleLogin := flag.String("console-login", "", "Reach the device's serial console through an SSH console server (Opengear: -port 3000+N) logged in as this user (SSH agent); -login/-password then answer the device's own login prompt")
+	consoleKey := flag.String("console-key", "", "Private key file for -console-login (default: SSH agent only)")
 	flag.Parse()
 	if *model != "" && (*command != "" || *test || *modelsDir == "") {
 		fmt.Fprintln(os.Stderr, "-model requires -models-dir and is incompatible with -command and -test")
@@ -172,7 +176,26 @@ func main() {
 	if devType != nil && *devType == "netconf" {
 		sshOpts = append(sshOpts, ssh.WithSSHNetconf())
 	}
-	connector := ssh.NewStreamer(*hostname, creds, sshOpts...)
+	var connector streamer.Connector
+	if *consoleLogin != "" {
+		serverOpts := []gcred.CredentialsOption{
+			gcred.WithUsername(*consoleLogin),
+			gcred.WithSSHAgentSocket(gcred.GetDefaultAgentSocket()),
+			gcred.WithLogger(logger),
+		}
+		if *consoleKey != "" {
+			key, err := os.ReadFile(*consoleKey)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "unable to read console key:", err)
+				os.Exit(2)
+			}
+			serverOpts = append(serverOpts, gcred.WithPrivateKey(key))
+		}
+		serverCreds := gcred.NewSimpleCredentials(serverOpts...)
+		connector = sshconsole.NewStreamer(*hostname, serverCreds, creds, sshOpts)
+	} else {
+		connector = ssh.NewStreamer(*hostname, creds, sshOpts...)
+	}
 	devFn, ok := deviceMaps[*devType]
 	if !ok {
 		panic(fmt.Errorf("unknown device %s", *devType))
