@@ -70,6 +70,7 @@ type GenericCLI struct {
 	credsInterceptor func(credentials.Credentials) credentials.Credentials
 	writeNewline     []byte
 	forceManualAuth  bool
+	passwordDelay    time.Duration
 	sftpEnabled      bool
 	defaultAnswers   []cmd.Answer
 	terminalParams   *terminalParams
@@ -108,6 +109,16 @@ func WithLoginEOFExpr(logout expr.Expr) GenericCLIOption {
 }
 
 // WithManualAuth forces manual auth
+// WithPasswordDelay waits before writing a password at the device's own
+// password prompt. A serial console's login(1) flushes pending input after
+// printing "Password:", so a password written the moment the prompt is read
+// can lose its first characters and fail.
+func WithPasswordDelay(d time.Duration) GenericCLIOption {
+	return func(h *GenericCLI) {
+		h.passwordDelay = d
+	}
+}
+
 func WithManualAuth() GenericCLIOption {
 	return func(h *GenericCLI) {
 		h.forceManualAuth = true
@@ -546,6 +557,15 @@ func genericLogin(ctx context.Context, connector streamer.Connector, cli Generic
 				return gerror.NewAuthException("cli auth user")
 			}
 			password := []byte(passwords[passwordIdx].Value())
+			if cli.passwordDelay > 0 {
+				timer := time.NewTimer(cli.passwordDelay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
 			if err := writeLoginLine(connector, cli, password); err != nil {
 				return err
 			}
